@@ -41,6 +41,7 @@ from smolagents.local_python_executor import (
     evaluate_subscript,
     fix_final_answer_code,
     get_safe_module,
+    pause_execution_timeout,
     timeout,
 )
 
@@ -2362,6 +2363,52 @@ result = "completed"
 """
         output = executor(code)
         assert output.output == "completed"
+
+    def test_pause_execution_timeout(self):
+        """Test that paused time does not count against the timeout limit."""
+
+        @timeout(1)
+        def task_with_pause():
+            time.sleep(0.2)
+            with pause_execution_timeout():
+                time.sleep(1.5)
+            time.sleep(0.2)
+            return "completed"
+
+        assert task_with_pause() == "completed"
+
+    def test_pause_execution_timeout_still_enforces_active_time(self):
+        """Test that unpaused time still triggers ExecutionTimeoutError."""
+
+        @timeout(1)
+        def task_with_slow_active_code():
+            with pause_execution_timeout():
+                time.sleep(0.5)
+            time.sleep(1.5)
+            return "should not complete"
+
+        with pytest.raises(ExecutionTimeoutError, match="Code execution exceeded the maximum execution time of 1"):
+            task_with_slow_active_code()
+
+    def test_pause_execution_timeout_nested(self):
+        """Test that nested pause_execution_timeout blocks remain paused until outermost exits."""
+
+        @timeout(1)
+        def nested_pause_task():
+            with pause_execution_timeout():
+                time.sleep(0.6)
+                with pause_execution_timeout():
+                    time.sleep(0.6)
+                time.sleep(0.6)
+            return "completed"
+
+        assert nested_pause_task() == "completed"
+
+    def test_pause_execution_timeout_noop_outside_timeout(self):
+        """Test that pause_execution_timeout is a safe no-op outside a timeout block."""
+        with pause_execution_timeout():
+            result = "ok"
+        assert result == "ok"
 
 
 @pytest.mark.parametrize(

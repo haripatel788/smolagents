@@ -21,10 +21,12 @@ import inspect
 import logging
 import math
 import re
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -282,12 +284,61 @@ class ExecutionTimeoutError(Exception):
     pass
 
 
+_thread_local = threading.local()
+
+
+class _TimeoutController:
+    """Tracks active (unpaused) execution time for a single `timeout()` invocation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._pause_count = 0
+        self._paused_at: float | None = None
+        self._total_paused = 0.0
+
+    def pause(self) -> None:
+        with self._lock:
+            if self._pause_count == 0:
+                self._paused_at = time.monotonic()
+            self._pause_count += 1
+            self._condition.notify_all()
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._pause_count > 0:
+                self._pause_count -= 1
+                if self._pause_count == 0 and self._paused_at is not None:
+                    self._total_paused += time.monotonic() - self._paused_at
+                    self._paused_at = None
+                    self._condition.notify_all()
+
+    def notify_done(self) -> None:
+        with self._lock:
+            self._condition.notify_all()
+
+
+@contextmanager
+def pause_execution_timeout():
+    """Pause the current thread's `timeout()` timer while executing external work (e.g., a managed agent)."""
+    controller = getattr(_thread_local, "timeout_controller", None)
+    if controller is not None:
+        controller.pause()
+    try:
+        yield
+    finally:
+        if controller is not None:
+            controller.resume()
+
+
 def timeout(timeout_seconds: int):
     """
     Decorator to limit the execution time of a function using threading.
 
     This implementation is cross-platform (works on Windows) and thread-safe (works when
     called from any thread, not just the main thread), unlike signal-based approaches.
+    The timer can be temporarily paused via `pause_execution_timeout()` (e.g., while
+    running a managed agent).
 
     Args:
         timeout_seconds (`int`): Maximum time in seconds allowed for function execution.
@@ -306,14 +357,34 @@ def timeout(timeout_seconds: int):
         def wrapper(*args, **kwargs):
             # Create a new ThreadPoolExecutor for each call to avoid threading issues
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(func, *args, **kwargs)
-                try:
-                    result = future.result(timeout=timeout_seconds)
-                    return result
-                except FuturesTimeoutError:
-                    raise ExecutionTimeoutError(
-                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
-                    )
+                controller = _TimeoutController()
+                start_time = time.monotonic()
+
+                def _run_with_controller():
+                    prev = getattr(_thread_local, "timeout_controller", None)
+                    _thread_local.timeout_controller = controller
+                    try:
+                        return func(*args, **kwargs)
+                    finally:
+                        _thread_local.timeout_controller = prev
+
+                future = executor.submit(_run_with_controller)
+                future.add_done_callback(lambda _: controller.notify_done())
+
+                with controller._condition:
+                    while not future.done():
+                        if controller._pause_count > 0:
+                            controller._condition.wait()
+                        else:
+                            active_elapsed = (time.monotonic() - start_time) - controller._total_paused
+                            remaining = timeout_seconds - active_elapsed
+                            if remaining <= 0:
+                                raise ExecutionTimeoutError(
+                                    f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
+                                )
+                            controller._condition.wait(timeout=remaining)
+
+                return future.result()
 
         return wrapper
 

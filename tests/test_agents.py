@@ -587,6 +587,65 @@ class TestAgent:
         assert "{{managed_agents_descriptions}}" not in managed_agent.system_prompt
         assert "You can also give tasks to team members." in manager_agent.system_prompt
 
+    def test_code_agent_managed_agent_pauses_execution_timeout(self):
+        """Test that a managed agent run exceeding the manager's code timeout does not fail."""
+        import time
+
+        class SlowManagedModel(Model):
+            def __init__(self):
+                super().__init__(model_id="fake")
+                self.calls = 0
+
+            def generate(self, messages, tools_to_call_from=None, **kwargs):
+                time.sleep(0.5)
+                self.calls += 1
+                name, args = ("final_answer", {"answer": "Paris"}) if self.calls >= 3 else ("noop", {})
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ChatMessageToolCall(
+                            id=f"c{self.calls}",
+                            type="function",
+                            function=ChatMessageToolCallFunction(name=name, arguments=args),
+                        )
+                    ],
+                )
+
+        class ManagerModel(Model):
+            def __init__(self):
+                super().__init__(model_id="fake")
+
+            def generate(self, messages, **kwargs):
+                code = 'final_answer(web_agent(task="What is the capital of France?"))'
+                return ChatMessage(role=MessageRole.ASSISTANT, content=f"Thought: ask web agent\n<code>\n{code}\n</code>")
+
+        @tool
+        def noop() -> str:
+            """Does nothing."""
+            return "nothing found yet"
+
+        web_agent = ToolCallingAgent(
+            tools=[noop],
+            model=SlowManagedModel(),
+            name="web_agent",
+            description="Searches the web.",
+            verbosity_level=0,
+        )
+        manager = CodeAgent(
+            tools=[],
+            model=ManagerModel(),
+            managed_agents=[web_agent],
+            max_steps=1,
+            verbosity_level=0,
+            executor_kwargs={"timeout_seconds": 1},
+        )
+        result = manager.run("Find the capital of France.", return_full_result=True)
+        assert web_agent.model.calls == 3
+        assert manager.memory.steps[1].error is None
+        assert result.state == "success"
+        assert "Paris" in result.output
+
     def test_replay_shows_logs(self, agent_logger):
         agent = CodeAgent(
             tools=[],
